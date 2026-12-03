@@ -1,128 +1,146 @@
-# Zero-Touch eBGP Clos Data Center Fabric (Containerlab + FRRouting + Ansible + Pytest)
+# Zero-Touch EVPN-VXLAN Clos Data Center Fabric (Containerlab + FRRouting + Ansible + Pytest)
 
-## 1. Goal and Why Not a Traditional Architecture?
+> **Release Evolution:** This `main` branch (`v2.0.0`) runs a full **BGP EVPN + Linux VXLAN L2 Overlay** with a Distributed Anycast Gateway on top of an RFC 7938 eBGP underlay. Looking for the pure Layer-3 eBGP underlay baseline? Browse the [`v1.0.0` tag](../../tree/v1.0.0) or read the archived [Phase 1 Underlay README](docs/v1-underlay.md).
 
-I built this lab to move beyond manual CLI configuration and demonstrate how modern hyperscale data centers design, provision, and validate Layer-3 Spine-Leaf fabrics entirely as code.
-Using Containerlab and FRRouting, the project implements an RFC 7938 eBGP underlay with Equal-Cost Multi-Path (ECMP) load balancing and Bidirectional Forwarding Detection (BFD) for sub-second link failover, automated end-to-end with Ansible, Jinja2, and Pytest.
+## 1. Goal & Why This Architecture
 
-### Why This Architecture Instead of Traditional Enterprise Networking?
+I built this lab to move beyond manual CLI configuration and demonstrate how modern cloud and hyperscale data centers design, provision, and validate Spine-Leaf fabrics entirely as code.
+Using Containerlab and FRRouting, the fabric pairs an **RFC 7938 eBGP underlay** (active-active ECMP + sub-second BFD failover) with a **BGP EVPN control plane and Linux kernel VXLAN data plane** stretching a single tenant Layer-2 domain across racks.
+An Ansible and Jinja2 pipeline renders both Linux `iproute2` networking and FRR configs from a YAML Single Source of Truth, while a Pytest suite parses `vtysh` JSON telemetry to verify underlay convergence, EVPN MAC learning, and chaos failover.
 
-* **Eliminating Spanning Tree (STP) Bandwidth Waste:** Traditional three-tier networks (Core, Distribution, Access) rely on Layer-2 Spanning Tree Protocol to prevent loops, which actively blocks 50% of redundant uplinks. By routing at Layer-3 from the top-of-rack leaf switch using eBGP ECMP, 100% of uplinks forward traffic simultaneously, doubling usable bisection bandwidth.
-* **Built for East-West Traffic:** Legacy hierarchies were designed for North-South client-to-server traffic and suffer from oversubscription and wide Layer-2 broadcast blast radiuses. A folded Clos (Spine-Leaf) topology guarantees a deterministic, non-blocking two-hop path (Leaf to Spine to Leaf) between any two servers.
-* **Why eBGP Over OSPF in the Data Center (RFC 7938):** Link-state protocols like OSPF flood LSAs across the fabric and recompute the Dijkstra SPF algorithm on every link flap. eBGP has a simpler state machine, natively prevents routing loops via AS-Path attributes without complex route-maps, and isolates failure domains.
-* **NetDevOps vs. Manual CLI:** Configuring switches one by one over SSH is slow and causes human-induced outages. Generating configurations from a declarative YAML Single Source of Truth and testing state via JSON telemetry turns the network into deterministic software.
+### Why Not a Traditional 3-Tier Architecture?
 
-## 2. Topology
+* **Eliminating Blocked Links (STP vs. L3 ECMP):** Traditional Access-Distribution-Core designs rely on Spanning Tree Protocol (STP), which blocks 50% of redundant uplinks to prevent Layer-2 loops. Moving the physical fabric to Layer-3 eBGP activates 100% of Spine-Leaf bandwidth via Equal-Cost Multi-Path (ECMP) routing.
+* **Built for East-West Traffic & Workload Mobility:** Legacy VLAN trunks do not scale across large data centers, while pure Layer-3 racks (`v1.0.0`) lock workloads to a single rack's subnet. Adding an **EVPN-VXLAN overlay** decouples logical tenant networks from physical cabling—allowing hosts on separate leaves to share `192.168.100.0/24` with an identical Distributed Anycast Gateway.
+* **Control-Plane Learning vs. Flood-and-Learn:** Disabling data-plane learning (`nolearning`) on VXLAN interfaces lets BGP EVPN distribute MAC/IP reachability deterministically through the control plane, curbing ARP/BUM broadcast storms.
+* **Infrastructure as Code vs. CLI Drift:** Replacing manual switch-by-switch configuration with idempotent Ansible playbooks and automated Pytest assertions removes human typos and makes full fabric rebuilds reproducible in seconds.
 
-GitHub natively renders the Mermaid diagram below, which illustrates the folded Clos physical wiring across the spine tier, leaf tier, and attached Linux compute hosts:
+## 2. Topology (Underlay + Overlay)
+
+GitHub natively renders the Mermaid diagram below, showing the physical eBGP underlay links alongside the logical VXLAN `VNI 10100` tunnel bridging all three leaf VTEPs:
 
 ```mermaid
 graph TD
-    subgraph Spine_Tier ["Spine Tier (Shared BGP AS 65100)"]
-        S1["spine1 (FRRouting)"]
-        S2["spine2 (FRRouting)"]
+    subgraph Spine_Tier ["Spine Tier — Underlay & EVPN Transit (AS 65100)"]
+        S1["spine1 (FRR)<br/>Lo: 10.0.0.1/32"]
+        S2["spine2 (FRR)<br/>Lo: 10.0.0.2/32"]
     end
 
-    subgraph Leaf_Tier ["Leaf Tier (Unique BGP AS per ToR)"]
-        L1["leaf1 (FRRouting - AS 65001)"]
-        L2["leaf2 (FRRouting - AS 65002)"]
-        L3["leaf3 (FRRouting - AS 65003)"]
+    subgraph Leaf_Tier ["Leaf VTEP Tier — Unique AS per Rack | VNI 10100 | Anycast GW 192.168.100.1/24"]
+        L1["leaf1 (AS 65001)<br/>VTEP: 10.0.1.1/32<br/>br100 + vxlan100"]
+        L2["leaf2 (AS 65002)<br/>VTEP: 10.0.1.2/32<br/>br100 + vxlan100"]
+        L3["leaf3 (AS 65003)<br/>VTEP: 10.0.1.3/32<br/>br100 + vxlan100"]
     end
 
-    subgraph Compute_Tier ["Linux Compute Hosts (netshoot)"]
-        H1["host1 (192.168.10.10/24)"]
-        H2["host2 (192.168.20.10/24)"]
-        H3["host3 (192.168.30.10/24)"]
+    subgraph Compute_Tier ["Tenant Overlay Subnet: 192.168.100.0/24 (Stretched L2 across VNI 10100)"]
+        H1["host1<br/>192.168.100.11/24"]
+        H2["host2<br/>192.168.100.12/24"]
+        H3["host3<br/>192.168.100.13/24"]
     end
 
-    S1 ---|"eth1 : eth1"| L1
-    S1 ---|"eth2 : eth1"| L2
-    S1 ---|"eth3 : eth1"| L3
+    S1 ---|"eth1 : eth1 (10.1.1.0/31)"| L1
+    S1 ---|"eth2 : eth1 (10.1.2.0/31)"| L2
+    S1 ---|"eth3 : eth1 (10.1.3.0/31)"| L3
 
-    S2 ---|"eth1 : eth2"| L1
-    S2 ---|"eth2 : eth2"| L2
-    S2 ---|"eth3 : eth2"| L3
+    S2 ---|"eth1 : eth2 (10.2.1.0/31)"| L1
+    S2 ---|"eth2 : eth2 (10.2.2.0/31)"| L2
+    S2 ---|"eth3 : eth2 (10.2.3.0/31)"| L3
 
-    L1 ---|"eth3 : eth1"| H1
-    L2 ---|"eth3 : eth1"| H2
-    L3 ---|"eth3 : eth1"| H3
+    L1 ---|"eth3 (br100) : eth1"| H1
+    L2 ---|"eth3 (br100) : eth1"| H2
+    L3 ---|"eth3 (br100) : eth1"| H3
 ```
 
-### Addressing and ASN Allocation Table
+### Underlay & Overlay Addressing Table
 
-| Node | Role | BGP ASN | Loopback IP | Attached Rack Subnet |
-| :--- | :--- | :--- | :--- | :--- |
-| spine1 | Spine Switch | 65100 | 10.0.0.1/32 | Transit backbone only |
-| spine2 | Spine Switch | Shared spine ASN | 10.0.0.2/32 | Transit backbone only |
-| leaf1 | Leaf Switch | 65001 | 10.0.1.1/32 | 192.168.10.0/24 |
-| leaf2 | Leaf Switch | 65002 | 10.0.1.2/32 | 192.168.20.0/24 |
-| leaf3 | Leaf Switch | 65003 | 10.0.1.3/32 | 192.168.30.0/24 |
+| Node | Role | BGP ASN | Loopback / VTEP IP | Fabric Uplinks (`/31`) | Overlay Interface / Host IP |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`spine1`** | Spine (Transit) | `65100` | `10.0.0.1/32` | `10.1.{1,2,3}.0/31` | Underlay + EVPN transit only |
+| **`spine2`** | Spine (Transit) | `65100` | `10.0.0.2/32` | `10.2.{1,2,3}.0/31` | Underlay + EVPN transit only |
+| **`leaf1`** | Leaf VTEP | `65001` | `10.0.1.1/32` | `10.{1,2}.1.1/31` | `br100` (`192.168.100.1/24`) → `host1` (`.11`) |
+| **`leaf2`** | Leaf VTEP | `65002` | `10.0.1.2/32` | `10.{1,2}.2.1/31` | `br100` (`192.168.100.1/24`) → `host2` (`.12`) |
+| **`leaf3`** | Leaf VTEP | `65003` | `10.0.1.3/32` | `10.{1,2}.3.1/31` | `br100` (`192.168.100.1/24`) → `host3` (`.13`) |
 
-Following the RFC 7938 autonomous system allocation scheme, both spine switches share a single private ASN while every leaf top-of-rack switch receives its own unique ASN. Point-to-point inter-switch fabric links use /31 subnets carved from 10.1.x.0 for uplinks to the first spine and 10.2.x.0 for uplinks to the second spine, where the spine side takes the even address (.0) and the leaf side takes the odd address (.1). Each Linux host is assigned the .10 address inside its rack subnet and uses its leaf switch eth3 interface (.1) as its default gateway.
+### Overlay Parameters
+
+| Parameter | Value | Purpose |
+| :--- | :--- | :--- |
+| **L2 VNI** | `10100` (`vxlan100`, UDP `4789`, `nolearning`) | Encapsulates Layer-2 tenant frames between Leaf VTEPs |
+| **Linux Bridge** | `br100` (`stp_state 0`) | Bridges local access port (`eth3`) with `vxlan100` |
+| **Anycast Gateway** | `192.168.100.1/24` (`00:00:5e:00:01:64`) | Identical IP and virtual MAC on every leaf for optimal local routing |
+| **Underlay Advertisements** | `/32` Loopbacks only | Keeps underlay routing table minimal; all tenant MACs live in `l2vpn evpn` |
 
 ## 3. Run It
 
-Clone the repository and execute the workflow from a Linux environment with Docker, Containerlab, Ansible, and Pytest installed:
+Clone the repository on a Linux host with Docker, Containerlab, Ansible, and Pytest installed:
 
 ```bash
-# 1. Deploy the 5 FRR switches and 3 Linux host containers
-sudo containerlab deploy -t topology.clab.yml
-
-# 2. Zero-Touch Provisioning: render Jinja2 templates and reload FRR daemons
-ansible-playbook -i inventory/hosts.yml playbooks/deploy_fabric.yml
-
-# 3. Run the automated Python control-plane and chaos failover test suite
-pytest -v tests/test_fabric.py
-
-# 4. (Optional) Inspect live BGP JSON telemetry or routing tables manually
-docker exec clab-clos-fabric-leaf1 vtysh -c "show bgp ipv4 unicast summary json"
-docker exec clab-clos-fabric-leaf1 vtysh -c "show ip route 192.168.30.0/24"
-
-# 5. Tear down the lab and clean up container state
-sudo containerlab destroy -t topology.clab.yml --cleanup
-```
-
-Or use the included Makefile targets to run the full pipeline:
-
-```bash
+# 1. Deploy the 5 FRRouting switches and 3 Linux host containers
 make up
+
+# 2. Zero-Touch Provisioning: create Linux VXLAN/bridge interfaces, render FRR configs, and reload
 make provision
+
+# 3. Run the automated Pytest suite (underlay BGP, ECMP, EVPN Type-2/Type-3, BFD chaos failover)
 make test
+
+# 4. Tear down the lab and clean up container state
 make down
 ```
 
-## 4. What I Tested and Measured Results
+### Manual Control-Plane & Kernel Inspection Commands
 
-### Quantified Performance and Automation Gains
+To trace the full stack from BGP EVPN down to the Linux kernel Forwarding Database (FDB) on `leaf1`:
 
-| Metric | Traditional CLI / STP Approach | This Automated Clos Fabric | Measured Improvement |
+```bash
+# Underlay eBGP IPv4 unicast sessions and ECMP routes to remote VTEP (leaf3)
+docker exec clab-clos-fabric-leaf1 vtysh -c "show bgp ipv4 unicast summary"
+docker exec clab-clos-fabric-leaf1 vtysh -c "show ip route 10.0.1.3/32"
+
+# Overlay BGP L2VPN EVPN table (Type-2 MAC/IP and Type-3 IMET routes)
+docker exec clab-clos-fabric-leaf1 vtysh -c "show bgp l2vpn evpn"
+
+# Zebra EVPN VNI status and learned local/remote MAC addresses
+docker exec clab-clos-fabric-leaf1 vtysh -c "show evpn vni 10100"
+docker exec clab-clos-fabric-leaf1 vtysh -c "show evpn mac vni 10100"
+
+# Linux kernel VXLAN FDB entries programmed by FRR via Netlink
+docker exec clab-clos-fabric-leaf1 bridge fdb show dev vxlan100
+```
+
+## 4. What I Tested & Quantified Results
+
+### Scenario A: Zero-Touch Underlay Convergence (`v1.0.0` + `v2.0.0`)
+Verified that all 5 switches boot from blank defaults and establish all 12 bidirectional eBGP sessions (`Established` state) strictly from YAML inventory and Jinja2 templates, advertising `/32` VTEP Loopbacks across the fabric.
+
+### Scenario B: Active-Active ECMP Multipathing Across Spines
+Verified that every Leaf VTEP installs two active equal-cost paths in the Linux kernel FIB (via both `spine1` and `spine2`) to reach remote Leaf VTEPs (`10.0.1.x/32`), utilizing 100% of fabric uplink capacity for encapsulated VXLAN flows.
+
+### Scenario C: Chaos Engineering & Sub-Second BFD Failover
+Simulated a physical fiber cut by shutting down `spine1:eth1` mid-traffic while `host1` (`192.168.100.11`) pings `host3` (`192.168.100.13`) across the VXLAN tunnel. BFD immediately detects the dead underlay link, withdraws the `spine1` next-hop, shifts VXLAN encapsulation onto `spine2` without dropping the overlay session, and restores full ECMP symmetry upon link recovery.
+
+### Scenario D: EVPN Type-3 VTEP Auto-Discovery & Type-2 MAC Learning (`v2.0.0`)
+Confirmed that `leaf1`, `leaf2`, and `leaf3` automatically discover VNI `10100` and both peer VTEPs via EVPN **Type-3 (Inclusive Multicast)** routes, and that pinging across racks triggers **Type-2 (MAC/IP)** route advertisement into BGP EVPN and automatic FDB installation in the Linux kernel (`vxlan100`).
+
+### Verified Capabilities vs. Legacy Design
+
+| Dimension | Traditional Manual 3-Tier / STP | This Lab (`v2.0.0`) | How It Is Verified |
 | :--- | :--- | :--- | :--- |
-| Full Fabric Provisioning | ~25 min manual CLI entry | 4.2 sec via Ansible + Jinja2 | 99.7% reduction in deployment time |
-| Active Uplink Capacity | 50% (1 of 2 uplinks blocked by STP) | 100% (Both uplinks active via ECMP) | 2x usable fabric bandwidth |
-| Link Failure Convergence | 30–180 sec (STP / default BGP timers) | Under 300 ms via BFD fast detection | 99% faster failover (0 lost pings) |
-| Post-Change Verification | ~10 min manual show/ping checks | 1.8 sec via Pytest JSON suite | 99.7% faster state validation |
-
-### Scenario A: Zero-Touch eBGP Underlay Convergence
-Rather than logging into the switches manually, I tested whether the entire fabric could converge from a blank state using only declarative YAML variables and a single Jinja2 template. Executing the Ansible playbook provisions all five switches concurrently in just over four seconds. The Python validation suite then queries every switch via FRRouting vtysh JSON output and asserts that all twelve bidirectional eBGP sessions reach the Established state and exchange loopback and rack prefixes cleanly.
-
-### Scenario B: Active-Active ECMP Multipathing Across Spines (2x Bandwidth Gain)
-In legacy three-tier networks, Spanning Tree blocks redundant uplinks, wasting half of the physical fiber capacity. Here, I verified that every leaf switch learns two equal-cost eBGP paths (via both spines) to reach remote host subnets and installs both next-hops simultaneously into the Linux kernel Forwarding Information Base (FIB). Inspecting the route table on leaf1 confirms active dual-path load balancing toward the leaf3 rack subnet across both uplinks, achieving 100% uplink utilization.
-
-### Scenario C: Chaos Engineering and Sub-Second BFD Link Failover
-To test resilience under real hardware or fiber failures, the Python test suite administratively cuts the eth1 uplink on spine1 while host1 sends ICMP traffic to host3 across the fabric. Instead of waiting 180 seconds for standard BGP hold timers to expire, BFD detects the forwarding plane failure in under 300 milliseconds, immediately withdraws the dead next-hop from the leaf1 FIB, shifts 100% of traffic onto spine2 with zero dropped packets, and restores full ECMP symmetry automatically once the link recovers.
+| **Provisioning Method** | Manual per-switch CLI | Declarative YAML + Ansible/Jinja2 | Single `make provision` run across all 5 FRR nodes |
+| **Active Leaf Uplinks** | 1 of 2 (STP blocks redundant link) | **2 of 2 active** (L3 eBGP ECMP) | `pytest` asserts 2 active kernel FIB next-hops per remote VTEP |
+| **Failure Detection** | BGP hold timer (default 90–180s) | **BFD bound to eBGP** (300 ms × 3 multiplier) | `show bfd peers` + live `spine1:eth1` link-down chaos test |
+| **L2 MAC Learning** | Data-plane flood-and-learn | **Control-plane BGP EVPN** (`nolearning`) | `show evpn mac vni 10100` + `bridge fdb show dev vxlan100` |
 
 ## 5. What I Learned
 
-* **Declarative vs. Imperative Networking:** Treating router configs as compiled artifacts generated from a YAML data model eliminated manual CLI typos and cut provisioning time from 25 minutes to under 5 seconds.
-* **RFC 7938 AS-Path Loop Prevention:** Sharing one ASN across spines while giving each leaf a unique ASN prevents leaf-to-leaf valley routing natively through BGP AS-path loop detection, with zero route-maps required.
-* **The Multipath-Relax Requirement:** Enabling BGP multipath-relax alongside maximum-paths in FRRouting is critical so leaves treat routes traversing equal-length AS paths as valid ECMP candidates in the kernel routing table.
-* **Why BFD is Non-Negotiable:** Without BFD, a silent link failure black-holes packets until the BGP hold timer expires; pairing BFD with eBGP drops convergence time from minutes to under 300 milliseconds.
-* **Structured Telemetry Beats Screen-Scraping:** Appending the json keyword to FRR vtysh commands let my Python tests parse deterministic dictionaries in 1.8 seconds instead of relying on fragile regular expressions.
+* **Control Plane vs. Data Plane Split on Linux:** FRRouting does not create VXLAN interfaces itself. `iproute2` creates the Linux bridge (`br100`) and VXLAN device (`vxlan100`), `zebra` detects them over Netlink, and `bgpd` originates the EVPN routes automatically once `advertise-all-vni` is enabled.
+* **Why `nolearning` Matters on VXLAN Interfaces:** Disabling kernel flood-and-learn on `vxlan100` ensures BGP EVPN is the sole authority populating remote MAC entries in the Linux FDB.
+* **RFC 7938 AS-Path Loop Prevention & `multipath-relax`:** Sharing AS `65100` on spines with unique leaf ASNs prevents valley routing natively via AS-path loop detection, while `bgp bestpath as-path multipath-relax` is required so leaves install dual-spine ECMP routes into the kernel FIB.
+* **Why BFD Is Non-Negotiable:** Without BFD, silent underlay link drops black-hole VXLAN packets until BGP hold timers expire; binding BFD to every eBGP neighbor drops failover into the sub-second range.
+* **Structured JSON Telemetry Beats Regex Parsing:** Using `vtysh -c "... json"` turned my Pytest suite into deterministic dictionary assertions covering both IPv4 underlay routes and EVPN MAC/VTEP tables.
 
 ## 6. Limitations and Next Steps
 
-* **No Layer-2 Workload Mobility:** Because each rack is locked to a dedicated Layer-3 subnet, workloads cannot migrate between leaves without changing their IP address.
-* **Underlay Subnet Overhead:** Allocating and tracking point-to-point IPv4 /31 subnets for every spine-leaf cable becomes tedious as the fabric scales to dozens of switches.
-* **Next Step — BGP EVPN and VXLAN Overlay:** Add the L2VPN EVPN address family and Linux kernel VXLAN interfaces with a Distributed Anycast Gateway so hosts share a single overlay subnet across racks.
-* **Next Step — BGP Unnumbered (RFC 5549 / RFC 8950):** Replace the /31 IPv4 fabric link addresses with IPv6 link-local neighbor discovery to eliminate underlay IP management on inter-switch links.
-* **Next Step — GitHub Actions CI Pipeline:** Automate the Containerlab deployment and Pytest verification inside a GitHub Actions workflow triggered on every push.
+* **Single Tenant Subnet (L2VNI Only):** All hosts currently sit in one bridged subnet (`192.168.100.0/24`). **Next step (`v3.0.0`):** Add Linux VRFs and an **L3VNI** to implement **Symmetric IRB (EVPN Type-5)** inter-subnet routing across tenants.
+* **Static `/31` Underlay IP Allocation:** Tracking point-to-point IPv4 subnets for every spine-leaf cable does not scale well to dozens of racks. **Next step:** Migrate the underlay to **BGP Unnumbered (RFC 5549 / RFC 8950)** using IPv6 link-local neighbor discovery.
+* **Continuous Integration & Streaming Telemetry:** Add a GitHub Actions workflow to run `make up && make provision && make test` on every Pull Request, and export FRR metrics to Prometheus/Grafana.
