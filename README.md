@@ -1,6 +1,6 @@
 # Zero-Touch EVPN-VXLAN Clos Data Center Fabric (Containerlab + FRRouting + Ansible + Pytest)
 
-> **Release Evolution:** This `main` branch (`v2.0.0`) runs a full **BGP EVPN + Linux VXLAN L2 Overlay** with a Distributed Anycast Gateway on top of an RFC 7938 eBGP underlay. Looking for the pure Layer-3 eBGP underlay baseline? Browse the [`v1.0.0` tag](../../tree/v1.0.0) or read the archived [Phase 1 Underlay README](docs/v1-underlay.md).
+ **Release Evolution:** This `main` branch (`v2.0.0`) runs a full **BGP EVPN + Linux VXLAN L2 Overlay** with a Distributed Anycast Gateway on top of an RFC 7938 eBGP underlay. Looking for the pure Layer-3 eBGP underlay baseline? Browse the [`v1.0.0` tag](../../tree/v1.0.0) or read the archived [Phase 1 Underlay README](docs/v1-underlay.md).
 
 ## 1. Goal & Why This Architecture
 
