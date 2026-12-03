@@ -1,8 +1,26 @@
 ---
-- name: Render and Deploy eBGP Clos Fabric Configuration
+- name: Configure Linux Kernel VXLAN Data Plane and FRR EVPN Control Plane
   hosts: fabric
   gather_facts: false
   tasks:
+    - name: Provision Linux VXLAN interface and Bridge on Leaf VTEPs
+      when: role == 'leaf'
+      ansible.builtin.raw: |
+        ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge stp_state 0
+        ip link set br100 address {{ anycast_gw_mac }}
+        ip addr replace {{ anycast_gw_ip }} dev br100
+        ip link set br100 up
+
+        ip link show vxlan100 >/dev/null 2>&1 || \
+          ip link add vxlan100 type vxlan id {{ vni_id }} dstport 4789 local {{ router_id }} nolearning
+        ip link set vxlan100 master br100
+        ip link set vxlan100 up
+
+        ip addr flush dev eth3
+        ip link set eth3 master br100
+        ip link set eth3 up
+      changed_when: true
+
     - name: Render FRR configuration from Jinja2 template
       ansible.builtin.template:
         src: ../templates/frr.conf.j2
@@ -11,6 +29,6 @@
         group: frr
         mode: "0640"
 
-    - name: Apply configuration via frrinit reload
+    - name: Reload FRR daemons to apply EVPN configuration
       ansible.builtin.command: /usr/lib/frr/frrinit.sh reload
       changed_when: true

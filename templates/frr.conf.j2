@@ -22,10 +22,18 @@ router bgp {{ asn }}
  {% endfor %}
  !
  address-family ipv4 unicast
-  {% for net in networks %}
-  network {{ net }}
-  {% endfor %}
+  network {{ router_id }}/32
   maximum-paths 4
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  {% for peer in neighbors %}
+  neighbor {{ peer.ip }} activate
+  {% endfor %}
+  {% if role == 'leaf' %}
+  advertise-all-vni
+  advertise-svi-ip
+  {% endif %}
  exit-address-family
 !
 line vty

@@ -53,3 +53,32 @@ def test_link_failure_and_bfd_failover():
             check=True
         )
         time.sleep(5)
+
+LEAVES = ["leaf1", "leaf2", "leaf3"]
+
+def test_evpn_vni_and_remote_vteps_discovered():
+    """Verify each leaf discovers VNI 10100 and both remote leaf VTEPs via EVPN Type-3 routes."""
+    for leaf in LEAVES:
+        vni_data = run_vtysh_json(leaf, "show evpn vni 10100")
+        assert vni_data.get("vni") == 10100, f"VNI 10100 not active on {leaf}"
+        assert vni_data.get("type") == "L2", f"Expected L2 VNI on {leaf}"
+        remote_vteps = vni_data.get("remoteVteps", [])
+        assert len(remote_vteps) == 2, f"{leaf} expected 2 remote VTEPs, found {remote_vteps}"
+
+def test_overlay_l2_reachability_and_type2_mac_learning():
+    """Generate traffic from host1 to host3 and verify EVPN Type-2 MAC learning across leaves."""
+    # Trigger ARP and ICMP across VNI 10100 from host1 (.11) to host3 (.13)
+    ping = subprocess.run(
+        ["docker", "exec", "clab-clos-fabric-host1", "ping", "-c", "3", "-W", "1", "192.168.100.13"],
+        capture_output=True, text=True
+    )
+    assert ping.returncode == 0, "Overlay VXLAN ping from host1 to host3 failed!"
+
+    # Verify leaf1 learned host3's remote MAC over the VXLAN tunnel via BGP EVPN Type-2
+    mac_data = run_vtysh_json("leaf1", "show evpn mac vni 10100")
+    macs = mac_data.get("macs", {})
+    remote_macs = [
+        mac for mac, info in macs.items()
+        if info.get("type") == "remote" and info.get("remoteVtep") == "10.0.1.3"
+    ]
+    assert len(remote_macs) >= 1, "leaf1 did not learn a remote MAC from VTEP 10.0.1.3 (leaf3)"
